@@ -1,102 +1,178 @@
-# Official Repo of Tree of Thoughts (ToT)
+# Tree of Thoughts на Qwen без серверов
 
-<p>
-    <a href="https://badge.fury.io/py/tree-of-thoughts-llm">
-        <img src="https://badge.fury.io/py/tree-of-thoughts-llm.svg">
-    </a>
-    <a href="https://www.python.org/">
-        <img alt="Build" src="https://img.shields.io/badge/Python-3.7+-1f425f.svg?color=purple">
-    </a>
-    <a href="https://copyright.princeton.edu/policy">
-        <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
-    </a>
-    <a href="https://zenodo.org/badge/latestdoi/642099326">
-        <img src="https://zenodo.org/badge/642099326.svg">
-    </a>
-</p>
+Это компактная версия Tree of Thoughts, переписанная под локальный запуск Qwen через `transformers`. Алгоритм ToT/BFS остался прежним: модель генерирует промежуточные варианты, оценивает состояния, выбирает лучшие ветки и продолжает поиск.
 
-![teaser](pics/teaser.png)
+Никаких сетевых прослоек и внешних платных SDK не требуется. Модель и веса загружаются прямо в Python-процесс через Hugging Face.
 
-Official implementation for paper [Tree of Thoughts: Deliberate Problem Solving with Large Language Models](https://arxiv.org/abs/2305.10601) with code, prompts, model outputs.
-Also check [its tweet thread](https://twitter.com/ShunyuYao12/status/1659357547474681857) in 1min.
+## Что внутри
 
+- `src/tot/methods/bfs.py` - ToT + BFS и naive sampling.
+- `src/tot/models.py` - прямой запуск Qwen через `AutoTokenizer` и `AutoModelForCausalLM`.
+- `src/tot/qwen.py` - список Qwen-моделей и короткие алиасы.
+- `src/tot/tasks/` - задачи `game24`, `text`, `crosswords`.
+- `run.py` - CLI для экспериментов.
 
+## Локальная установка
 
-
-
-## Setup
-1. Set up OpenAI API key and store in environment variable ``OPENAI_API_KEY`` (see [here](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)). 
-
-2. Install `tot` package in two ways:
-- Option 1: Install from PyPI
 ```bash
-pip install tree-of-thoughts-llm
-```
-- Option 2: Install from source
-```bash
-git clone https://github.com/princeton-nlp/tree-of-thought-llm
-cd tree-of-thought-llm
+python -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
-pip install -e .  # install `tot` package
+pip install -e .
 ```
 
+На машине без GPU это будет работать очень медленно. Нормальный сценарий для этого проекта - Google Colab с GPU.
 
-## Quick Start
-The following minimal script will attempt to solve the game of 24 with `4 5 6 10` (might be a bit slow as it's using GPT-4):
+## Запуск в Google Colab
+
+1. Включи GPU: `Runtime -> Change runtime type -> GPU`.
+
+2. Проверь видеокарту:
+
 ```python
-import argparse
-from tot.methods.bfs import solve
-from tot.tasks.game24 import Game24Task
-
-args = argparse.Namespace(backend='gpt-4', temperature=0.7, task='game24', naive_run=False, prompt_sample=None, method_generate='propose', method_evaluate='value', method_select='greedy', n_generate_sample=1, n_evaluate_sample=3, n_select_sample=5)
-
-task = Game24Task()
-ys, infos = solve(args, task, 900)
-print(ys[0])
+!nvidia-smi
 ```
 
-And the output would be something like (note it's not deterministic, and sometimes the output can be wrong):
+Если дали T4 16 GB, начни с `qwen2.5-3b`. Если L4/A100, можно пробовать `qwen2.5-7b` и крупнее.
+
+3. Установи проект:
+
+```python
+%cd /content/tree-of-thought-llm
+!pip install -q -r requirements.txt
+!pip install -q -e .
 ```
-10 - 4 = 6 (left: 5 6 6)
-5 * 6 = 30 (left: 6 30)
-30 - 6 = 24 (left: 24)
-Answer: (5 * (10 - 4)) - 6 = 24
+
+4. Для первого запуска лучше ограничить генерацию:
+
+```python
+import os
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+os.environ["QWEN_MAX_NEW_TOKENS"] = "512"
+os.environ["QWEN_DTYPE"] = "float16"
+os.environ["QWEN_DEVICE_MAP"] = "auto"
+os.environ["QWEN_DISABLE_THINKING"] = "1"
 ```
 
-## Paper Experiments
+5. Предзагрузи модель. Это отделяет проблемы скачивания от запуска ToT:
 
-Run experiments via ``sh scripts/{game24, text, crosswords}/{standard_sampling, cot_sampling, bfs}.sh``, except in crosswords we use a DFS algorithm for ToT, which can be run via ``scripts/crosswords/search_crosswords-dfs.ipynb``.
+```python
+from huggingface_hub import snapshot_download
 
-The very simple ``run.py`` implements the ToT + BFS algorithm, as well as the naive IO/CoT sampling. Some key arguments:
-
-- ``--naive_run``: if True, run naive IO/CoT sampling instead of ToT + BFS.
--  ``--prompt_sample`` (choices=[``standard``, ``cot``]): sampling prompt
-- ``--method_generate`` (choices=[``sample``, ``propose``]): thought generator, whether to sample independent thoughts (used in Creative Writing) or propose sequential thoughts (used in Game of 24)
-- ``--method_evaluate`` (choices=[``value``, ``vote``]): state evaluator, whether to use the value states independently (used in Game of 24) or vote on states together (used in Creative Writing)
-- ``--n_generate_sample``: number of times to prompt for thought generation
-- ``--n_evaluate_sample``: number of times to prompt for state evaluation
-- ``--n_select_sample``: number of states to keep from each step (i.e. ``b`` in the paper's ToT + BFS algorithm)
-
-
-
-## Paper Trajectories
-``logs/`` contains all the trajectories from the paper's experiments, except for ``logs/game24/gpt-4_0.7_propose1_value3_greedy5_start900_end1000.json`` which was reproduced after the paper (as the original experiment was done in a notebook) and achieved a 69\% score instead of the original 74\% score due to randomness in GPT decoding. We hope to aggregate multiple runs in the future to account for sampling randomness and update the paper, but this shouldn't affect the main conclusions of the paper.
-
-## How to Add A New Task
-Setting up a new task is easy, and mainly involves two steps.
-* Set up a new task class in ``tot/tasks/`` and task files in ``tot/data/``. See ``tot/tasks/game24.py`` for an example. Add the task to ``tot/tasks/__init__.py``.
-* Set up task-specific prompts in ``tot/prompts/``. See ``tot/prompts/game24.py`` for an example. Depending on the nature of the task, choose ``--method_generate`` (choices=[``sample``, ``propose``]) and ``--method_evaluate`` (choices=[``value``, ``vote``]) and their corresponding prompts. 
-
-## Citations
-Please cite the paper and star this repo if you use ToT and find it interesting/useful, thanks! Feel free to contact shunyuyao.cs@gmail.com or open an issue if you have any questions.
-
-```bibtex
-@misc{yao2023tree,
-      title={{Tree of Thoughts}: Deliberate Problem Solving with Large Language Models}, 
-      author={Shunyu Yao and Dian Yu and Jeffrey Zhao and Izhak Shafran and Thomas L. Griffiths and Yuan Cao and Karthik Narasimhan},
-      year={2023},
-      eprint={2305.10601},
-      archivePrefix={arXiv},
-      primaryClass={cs.CL}
-}
+snapshot_download(
+    repo_id="Qwen/Qwen2.5-3B-Instruct",
+    local_files_only=False,
+    max_workers=1,
+)
 ```
+
+6. Запусти Game24:
+
+```python
+!python run.py \
+  --model qwen2.5-3b \
+  --task game24 \
+  --task_start_index 900 \
+  --task_end_index 901 \
+  --method_generate propose \
+  --method_evaluate value \
+  --method_select greedy \
+  --n_evaluate_sample 3 \
+  --n_select_sample 5
+```
+
+Когда убедишься, что всё работает, можно заменить модель:
+
+```python
+!python run.py --model qwen2.5-7b --task game24 ...
+```
+
+## Выбор модели
+
+Показать встроенный список:
+
+```bash
+python run.py --list_models
+```
+
+Можно передавать алиас:
+
+```bash
+python run.py --model qwen2.5-7b --task game24 ...
+```
+
+Или полный Hugging Face id:
+
+```bash
+python run.py --model Qwen/Qwen2.5-14B-Instruct --task game24 ...
+```
+
+## Рекомендуемые модели
+
+- `qwen2.5-3b` - стартовый вариант для Colab T4.
+- `qwen2.5-7b` - базовый вариант для L4/A100 или если хватает памяти.
+- `qwen2.5-math-7b` - хороший кандидат для Game24.
+- `qwen2.5-14b` / `qwen2.5-32b` - лучше качество, но нужен более сильный GPU.
+- `qwen3-8b` / `qwen3-14b` - можно использовать, но thinking mode лучше держать выключенным.
+- `qwen3-instruct-*-2507` - instruct-варианты Qwen3 без reasoning-блока, удобнее для парсинга.
+
+## Переменные окружения
+
+- `QWEN_MODEL` - модель по умолчанию для прямых вызовов `qwen(...)`.
+- `QWEN_CACHE_DIR` - директория кеша Hugging Face с весами.
+- `QWEN_LOCAL_FILES_ONLY=1` - использовать только уже скачанные веса.
+- `QWEN_DTYPE` - `auto`, `float16`, `bfloat16`, `float32`; для Colab T4 обычно ставь `float16`.
+- `QWEN_DEVICE_MAP` - по умолчанию `auto`.
+- `QWEN_MAX_NEW_TOKENS` - лимит новых токенов, по умолчанию берётся из вызова.
+- `QWEN_TOP_P` - по умолчанию `0.8`.
+- `QWEN_TOP_K` - по умолчанию `20`.
+- `QWEN_DISABLE_THINKING` - для Qwen3 отключает thinking mode, по умолчанию включено.
+
+## Ноутбук
+
+`test.ipynb` уже настроен на прямой запуск через `transformers`. В первой ячейке можно выбрать модель:
+
+```python
+args.model = "qwen2.5-3b"
+```
+
+Первый запуск скачает веса модели в кеш Hugging Face. Последующие запуски будут брать их из кеша.
+
+## Частая ошибка
+
+Если видишь:
+
+```text
+ModuleNotFoundError: No module named 'torch'
+```
+
+значит зависимости установлены не в тот Python/kernel или ещё не установлены после обновления проекта. В ноутбуке выполни:
+
+```python
+%pip install -r requirements.txt
+%pip install -e .
+```
+
+После установки перезапусти kernel и запускай ячейки заново.
+
+Если видишь:
+
+```text
+Broken pipe thrown while requesting HEAD https://huggingface.co/...
+```
+
+это сбой сетевого соединения при скачивании весов с Hugging Face. Код тут ни при чём: повтори ячейку предзагрузки модели, проверь интернет/VPN, либо запускай в Colab. Если загрузка часто рвётся, оставь `max_workers=1`, как в README, чтобы Hugging Face Hub не делал параллельные запросы.
+
+Предупреждение:
+
+```text
+TqdmWarning: IProgress not found
+```
+
+не ломает запуск. Оно убирается установкой `ipywidgets` из `requirements.txt` и перезапуском kernel.
+
+## Источники
+
+- Qwen3 model card с прямым `transformers`-примером: https://huggingface.co/Qwen/Qwen3-8B
+- Qwen2.5 release: https://qwenlm.github.io/blog/qwen2.5/

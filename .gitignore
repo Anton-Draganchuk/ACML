@@ -1,6 +1,9 @@
-/*__pycache__/
+__pycache__/
 dist/
-src/tree_of_thoughts_llm.egg-info/
+logs/
+venv/
+*.egg-info/
+.ipynb_checkpoints/
 .env
 *.pyc
 *.DS_Store

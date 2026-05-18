@@ -1,4 +1,5 @@
 python run.py \
+    --model "${QWEN_MODEL:-qwen2.5-7b}" \
     --task text \
     --task_start_index 0 \
     --task_end_index 100 \

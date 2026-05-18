@@ -1,4 +1,5 @@
 python run.py \
+    --model "${QWEN_MODEL:-qwen2.5-7b}" \
     --task game24 \
     --task_start_index 900 \
     --task_end_index 1000 \

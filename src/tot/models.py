@@ -1,47 +1,204 @@
 import os
-import openai
-import backoff 
+import re
+from functools import lru_cache
+from typing import Any
 
-completion_tokens = prompt_tokens = 0
+from tot.qwen import DEFAULT_MODEL_ALIAS, model_id
 
-api_key = os.getenv("OPENAI_API_KEY", "")
-if api_key != "":
-    openai.api_key = api_key
-else:
-    print("Warning: OPENAI_API_KEY is not set")
-    
-api_base = os.getenv("OPENAI_API_BASE", "")
-if api_base != "":
-    print("Warning: OPENAI_API_BASE is set to {}".format(api_base))
-    openai.api_base = api_base
 
-@backoff.on_exception(backoff.expo, openai.error.OpenAIError)
-def completions_with_backoff(**kwargs):
-    return openai.ChatCompletion.create(**kwargs)
+completion_tokens = 0
+prompt_tokens = 0
 
-def gpt(prompt, model="gpt-4", temperature=0.7, max_tokens=1000, n=1, stop=None) -> list:
+
+class QwenLoadError(RuntimeError):
+    pass
+
+
+def _missing_dependency_message() -> str:
+    return (
+        "Qwen direct inference requires torch, transformers and accelerate. "
+        "Install them in the active notebook kernel with: "
+        "%pip install -r requirements.txt"
+    )
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).lower() not in {"0", "false", "no", "off"}
+
+
+def _dtype():
+    value = os.getenv("QWEN_DTYPE", "auto").lower()
+    if value == "auto":
+        return "auto"
+
+    import torch
+
+    aliases = {
+        "fp16": "float16",
+        "float16": "float16",
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "fp32": "float32",
+        "float32": "float32",
+    }
+    if value not in aliases:
+        raise QwenLoadError(f"Unsupported QWEN_DTYPE={value!r}")
+    return getattr(torch, aliases[value])
+
+
+def _device_map() -> str:
+    return os.getenv("QWEN_DEVICE_MAP", "auto")
+
+
+def _cache_dir() -> str | None:
+    return os.getenv("QWEN_CACHE_DIR") or None
+
+
+def _max_new_tokens(default: int) -> int:
+    return int(os.getenv("QWEN_MAX_NEW_TOKENS", str(default)))
+
+
+def _top_p() -> float:
+    return float(os.getenv("QWEN_TOP_P", "0.8"))
+
+
+def _top_k() -> int:
+    return int(os.getenv("QWEN_TOP_K", "20"))
+
+
+def _disable_thinking(model: str) -> bool:
+    return "qwen3" in model.lower() and _env_flag("QWEN_DISABLE_THINKING", "1")
+
+
+def _strip_thinking(text: str) -> str:
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+
+def _apply_stop(text: str, stop: str | list[str] | None) -> str:
+    if stop is None:
+        return text
+    stops = [stop] if isinstance(stop, str) else stop
+    cut = len(text)
+    for token in stops:
+        idx = text.find(token)
+        if idx != -1:
+            cut = min(cut, idx)
+    return text[:cut]
+
+
+@lru_cache(maxsize=2)
+def _load_model(resolved_model: str, dtype_name: str, device_map: str, cache_dir: str | None, local_only: bool):
+    try:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise QwenLoadError(_missing_dependency_message()) from exc
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        resolved_model,
+        cache_dir=cache_dir,
+        local_files_only=local_only,
+    )
+    model = AutoModelForCausalLM.from_pretrained(
+        resolved_model,
+        torch_dtype=_dtype(),
+        device_map=device_map,
+        cache_dir=cache_dir,
+        local_files_only=local_only,
+    )
+    model.eval()
+    return tokenizer, model
+
+
+def _model_bundle(model: str):
+    return _load_model(
+        model,
+        os.getenv("QWEN_DTYPE", "auto"),
+        _device_map(),
+        _cache_dir(),
+        _env_flag("QWEN_LOCAL_FILES_ONLY", "0"),
+    )
+
+
+def _chat_text(tokenizer: Any, messages: list[dict[str, str]], model: str) -> str:
+    kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+    }
+    if _disable_thinking(model):
+        kwargs["enable_thinking"] = False
+
+    try:
+        return tokenizer.apply_chat_template(messages, **kwargs)
+    except TypeError:
+        kwargs.pop("enable_thinking", None)
+        return tokenizer.apply_chat_template(messages, **kwargs)
+
+
+def qwen(
+    prompt: str,
+    model: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1000,
+    n: int = 1,
+    stop: str | list[str] | None = None,
+) -> list[str]:
     messages = [{"role": "user", "content": prompt}]
-    return chatgpt(messages, model=model, temperature=temperature, max_tokens=max_tokens, n=n, stop=stop)
-    
-def chatgpt(messages, model="gpt-4", temperature=0.7, max_tokens=1000, n=1, stop=None) -> list:
+    return chatqwen(messages, model=model, temperature=temperature, max_tokens=max_tokens, n=n, stop=stop)
+
+
+def chatqwen(
+    messages: list[dict[str, str]],
+    model: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1000,
+    n: int = 1,
+    stop: str | list[str] | None = None,
+) -> list[str]:
     global completion_tokens, prompt_tokens
-    outputs = []
-    while n > 0:
-        cnt = min(n, 20)
-        n -= cnt
-        res = completions_with_backoff(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens, n=cnt, stop=stop)
-        outputs.extend([choice.message.content for choice in res.choices])
-        # log completion tokens
-        completion_tokens += res.usage.completion_tokens
-        prompt_tokens += res.usage.prompt_tokens
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise QwenLoadError(_missing_dependency_message()) from exc
+
+    resolved_model = model_id(model or os.getenv("QWEN_MODEL", DEFAULT_MODEL_ALIAS))
+    tokenizer, hf_model = _model_bundle(resolved_model)
+    text = _chat_text(tokenizer, messages, resolved_model)
+    inputs = tokenizer([text], return_tensors="pt")
+    inputs = inputs.to(hf_model.device)
+
+    prompt_len = int(inputs["input_ids"].shape[-1])
+    prompt_tokens += prompt_len * n
+
+    generation_kwargs: dict[str, Any] = {
+        **inputs,
+        "max_new_tokens": _max_new_tokens(max_tokens),
+        "pad_token_id": tokenizer.eos_token_id,
+    }
+    if temperature and temperature > 0:
+        generation_kwargs.update(
+            {
+                "do_sample": True,
+                "temperature": temperature,
+                "top_p": _top_p(),
+                "top_k": _top_k(),
+            }
+        )
+    else:
+        generation_kwargs["do_sample"] = False
+
+    outputs: list[str] = []
+    with torch.inference_mode():
+        for _ in range(n):
+            generated = hf_model.generate(**generation_kwargs)
+            output_ids = generated[0][prompt_len:]
+            completion_tokens += int(output_ids.shape[-1])
+            text = tokenizer.decode(output_ids, skip_special_tokens=True)
+            text = _apply_stop(_strip_thinking(text), stop).strip()
+            outputs.append(text)
+
     return outputs
-    
-def gpt_usage(backend="gpt-4"):
-    global completion_tokens, prompt_tokens
-    if backend == "gpt-4":
-        cost = completion_tokens / 1000 * 0.06 + prompt_tokens / 1000 * 0.03
-    elif backend == "gpt-3.5-turbo":
-        cost = completion_tokens / 1000 * 0.002 + prompt_tokens / 1000 * 0.0015
-    elif backend == "gpt-4o":
-        cost = completion_tokens / 1000 * 0.00250 + prompt_tokens / 1000 * 0.01
-    return {"completion_tokens": completion_tokens, "prompt_tokens": prompt_tokens, "cost": cost}
+
+
+def qwen_usage(*_args, **_kwargs):
+    return {"completion_tokens": completion_tokens, "prompt_tokens": prompt_tokens, "cost": 0}
