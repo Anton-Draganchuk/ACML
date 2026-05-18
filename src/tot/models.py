@@ -47,7 +47,11 @@ def _dtype():
 
 
 def _device_map() -> str:
-    return os.getenv("QWEN_DEVICE_MAP", "auto")
+    return os.getenv("QWEN_DEVICE_MAP", "")
+
+
+def _device_hint() -> str:
+    return os.getenv("QWEN_DEVICE", "cuda:0")
 
 
 def _cache_dir() -> str | None:
@@ -87,11 +91,31 @@ def _apply_stop(text: str, stop: str | list[str] | None) -> str:
 
 
 @lru_cache(maxsize=2)
-def _load_model(resolved_model: str, dtype_name: str, device_map: str, cache_dir: str | None, local_only: bool):
+def _load_model(
+    resolved_model: str,
+    dtype_name: str,
+    device_map: str,
+    device_hint: str,
+    cache_dir: str | None,
+    local_only: bool,
+):
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise QwenLoadError(_missing_dependency_message()) from exc
+
+    kwargs: dict[str, Any] = {
+        "torch_dtype": _dtype(),
+        "cache_dir": cache_dir,
+        "local_files_only": local_only,
+    }
+
+    if device_hint and device_map:
+        raise QwenLoadError("Use either QWEN_DEVICE or QWEN_DEVICE_MAP, not both.")
+    if device_hint:
+        kwargs["device_map"] = None
+    elif device_map:
+        kwargs["device_map"] = device_map
 
     tokenizer = AutoTokenizer.from_pretrained(
         resolved_model,
@@ -100,11 +124,10 @@ def _load_model(resolved_model: str, dtype_name: str, device_map: str, cache_dir
     )
     model = AutoModelForCausalLM.from_pretrained(
         resolved_model,
-        torch_dtype=_dtype(),
-        device_map=device_map,
-        cache_dir=cache_dir,
-        local_files_only=local_only,
+        **kwargs,
     )
+    if device_hint:
+        model = model.to(device_hint)
     model.eval()
     return tokenizer, model
 
@@ -114,9 +137,38 @@ def _model_bundle(model: str):
         model,
         os.getenv("QWEN_DTYPE", "auto"),
         _device_map(),
+        _device_hint(),
         _cache_dir(),
         _env_flag("QWEN_LOCAL_FILES_ONLY", "0"),
     )
+
+
+def qwen_runtime_info(model: str | None = None) -> dict[str, Any]:
+    import torch
+
+    resolved_model = model_id(model or os.getenv("QWEN_MODEL", DEFAULT_MODEL_ALIAS))
+    requested_device = _device_hint() or f"device_map={_device_map()}"
+    cuda_available = torch.cuda.is_available()
+    mps_available = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    cuda_devices = []
+    if cuda_available:
+        cuda_devices = [
+            {
+                "index": i,
+                "name": torch.cuda.get_device_name(i),
+                "total_memory_gb": round(torch.cuda.get_device_properties(i).total_memory / 1024**3, 2),
+            }
+            for i in range(torch.cuda.device_count())
+        ]
+    return {
+        "model": resolved_model,
+        "requested_device": requested_device,
+        "dtype": os.getenv("QWEN_DTYPE", "auto"),
+        "cuda_available": cuda_available,
+        "cuda_device_count": torch.cuda.device_count() if cuda_available else 0,
+        "cuda_devices": cuda_devices,
+        "mps_available": mps_available,
+    }
 
 
 def _chat_text(tokenizer: Any, messages: list[dict[str, str]], model: str) -> str:
